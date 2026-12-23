@@ -643,14 +643,21 @@ def emerge_base(plan, portage, dry_run):
         dry_run,
     )
     pkgs = portage["want"]
-    cmd = ["emerge", "--verbose", "--noreplace"]
+    cmd = ["emerge", "--verbose"]
     if portage["binary"]:
         cmd.append("--getbinpkg")
         print("emerging from binhost")
     else:
         cmd.append("--getbinpkg=n")
         print("compiling from source (binary = false)")
-    chroot_cmd(cmd + pkgs, dry_run)
+    # The kernel post-install hook runs during emerge. Make its Btrfs
+    # tools and dracut support available before installing the kernel.
+    chroot_cmd(
+        cmd + ["--oneshot", "--changed-use",
+         "sys-fs/btrfs-progs", "sys-kernel/dracut", "sys-kernel/installkernel"],
+        dry_run,
+    )
+    chroot_cmd(cmd + ["--noreplace"] + pkgs, dry_run)
 
     if plan.get("dual_boot"):
         write_portage(
@@ -676,11 +683,45 @@ def emerge_base(plan, portage, dry_run):
 
     if dry_run:
         return
+    ensure_initramfs()
+
+
+def nonempty(path):
+    return path.is_file() and path.stat().st_size > 0
+
+
+def ensure_initramfs():
     boot = MNT / "boot"
-    if not list(boot.glob("vmlinuz*")):
-        raise InstallError("no kernel in /boot after emerging gentoo-kernel-bin")
-    if not list(boot.glob("initramfs*")):
-        raise InstallError("no initramfs in /boot, dracut didn't run")
+    kernels = sorted(k for k in boot.glob("vmlinuz-*") if nonempty(k) and not k.is_symlink())
+    if not kernels:
+        raise InstallError("no versioned kernel in /boot after emerge")
+    for kernel in kernels:
+        version = kernel.name.removeprefix("vmlinuz-")
+        image = boot / ("initramfs-%s.img" % version)
+        if nonempty(image) or nonempty(image.with_suffix("")):
+            continue
+        step("building missing initramfs for %s" % version)
+        chroot_cmd(["dracut", "--force", "/boot/" + image.name, version], False)
+        if not nonempty(image):
+            raise InstallError("dracut produced no usable %s" % image.name)
+
+
+def validate_grub(text):
+    boot = MNT / "boot"
+    for entry in re.split(r"(?m)^\s*menuentry\s+", text)[1:]:
+        kernel = re.search(r"(?m)^\s*linux(?:efi)?\s+(\S+)", entry)
+        initrd = re.search(r"(?m)^\s*initrd(?:efi)?[ \t]+(.+)$", entry)
+        if not kernel or not initrd:
+            continue
+        name = Path(kernel[1]).name
+        if not name.startswith("vmlinuz-") or not nonempty(boot / name):
+            continue
+        base = "initramfs-" + name.removeprefix("vmlinuz-")
+        for arg in initrd[1].split():
+            image = Path(arg).name
+            if image in (base, base + ".img") and nonempty(boot / image):
+                return
+    raise InstallError("grub.cfg has no menu entry with a matching kernel and initramfs")
 
 
 def write_fstab(root_part, efi_part, dry_run):
@@ -785,8 +826,7 @@ def install_bootloader(plan, cfg, dry_run):
     if not grub_cfg.is_file():
         raise InstallError("grub.cfg was not generated")
     text = grub_cfg.read_text(encoding="utf-8", errors="replace")
-    if "menuentry " not in text:
-        raise InstallError("grub.cfg has no menuentry, you'd just get the firmware menu")
+    validate_grub(text)
     if dual:
         others = len(re.findall(r"^menuentry ", text, flags=re.M)) - 1
         print("grub: %d other os entries" % max(0, others))
@@ -986,7 +1026,10 @@ def run_install(plan, cfg, dry_run):
         seed_genix(cfg, settings, dry_run)
         step("grub")
         install_bootloader(plan, cfg, dry_run)
-        chroot_cmd(["genix-rebuild", "switch", "--no-emerge"], dry_run, check=False)
+        chroot_cmd(["genix-rebuild", "switch", "--no-emerge"], dry_run)
+        if not dry_run:
+            # The first generation can regenerate the GRUB menu.
+            validate_grub((MNT / "boot/grub/grub.cfg").read_text(errors="replace"))
     finally:
         cleanup_chroot(dry_run)
         sh(["umount", "-R", str(MNT)], dry_run, check=False)

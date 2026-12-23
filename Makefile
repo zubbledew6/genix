@@ -43,3 +43,4 @@ install: all
 test: all
 	$(BUILD)/genix-render example/configuration.toml /tmp/genix-rend-test
 	python3 -m py_compile lib/genix/installer.py
+	python3 -m unittest discover -s tests
