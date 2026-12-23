@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: build-iso
+  group: build-iso-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -20,8 +20,6 @@ jobs:
           pacman -Syu --noconfirm --needed archiso git base-devel sudo rsync
       - name: checkout
         uses: actions/checkout@v4
-        with:
-          ref: main
 
       - name: build iso
         run: |
